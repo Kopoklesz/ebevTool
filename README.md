@@ -233,11 +233,18 @@ onnan egy kattintással meg lehet nyitni.
 
 ## Telepítés
 
-- Python 3
-- Függőségek:
+- Python 3.10 (ezzel készülnek a kiadások)
+- Függőségek (pontos verziókra rögzítve, hogy minden build ugyanazt kapja):
 
 ```
 pip install -r requirements.txt
+```
+
+Fejlesztéshez/buildhez a `requirements-dev.txt` a PyInstallert és a
+tesztelőt is telepíti:
+
+```
+pip install -r requirements-dev.txt
 ```
 
 - Firebase konfiguráció: az alkalmazás oldalsávjában a **⚙ Beállítások**
@@ -256,6 +263,18 @@ Beállítások ablakban adja meg (lásd lent):
 ```
 pyinstaller --onefile --windowed --collect-all tkinterdnd2 --name Statisztika_generalas gui.py
 ```
+
+## Tesztek
+
+```
+python -m pytest tests
+python -m pyflakes *.py
+```
+
+A tesztek hálózat és Firebase nélkül futnak (a Firebase-hívásokat
+ál-kapcsolat helyettesíti), és a `gui.py`-t nem importálják — az importáláskor
+beállítást olvasna és költöztetne. Kiadás előtt mindkettőnek tisztán kell
+lefutnia.
 
 ## Frissítés / új verzió kiadása
 
@@ -316,7 +335,8 @@ működésképtelen állapotban.
    git tag 2026.09.01
    git push origin main --tags
    ```
-3. Buildeld az `.exe`-t a fenti PyInstaller-paranccsal.
+3. Futtasd a teszteket (lásd fent), majd buildeld az `.exe`-t a fenti
+   PyInstaller-paranccsal.
 4. A GitHubon hozz létre egy release-t erre a tag-re, és **csatold hozzá a
    `dist/Statisztika_generalas.exe` fájlt**. A leírásba írt szöveg megjelenik
    a felhasználónál a frissítés ablakban.

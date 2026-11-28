@@ -556,7 +556,9 @@ class App:
                 result = work_fn()
                 self.root.after(0, lambda: self._finish_async(on_done, result, None))
             except Exception as e:
-                self.root.after(0, lambda: self._finish_async(on_done, None, e))
+                # 'err=e': az 'e' az except blokk végén törlődik, a később
+                # lefutó lambda csak így kapja meg a hibát
+                self.root.after(0, lambda err=e: self._finish_async(on_done, None, err))
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1630,7 +1632,7 @@ class App:
                 result = work()
                 self.root.after(0, lambda: done(result, None))
             except Exception as e:
-                self.root.after(0, lambda: done(None, e))
+                self.root.after(0, lambda err=e: done(None, err))
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1838,7 +1840,7 @@ class App:
             result = work_fn()
             self.root.after(0, lambda: on_done(result, None))
         except Exception as e:
-            self.root.after(0, lambda: on_done(None, e))
+            self.root.after(0, lambda err=e: on_done(None, err))
 
     # --- Beállítások (titkosított config.dat szerkesztése) ---
 

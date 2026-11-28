@@ -1,5 +1,7 @@
 import hashlib
 import json
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -9,8 +11,13 @@ from cryptography.fernet import Fernet
 from generate import ado_key, entry_key, iso_to_serial, serial_to_iso, taj_key
 
 IDENTITY_URL = 'https://identitytoolkit.googleapis.com/v1/accounts:signUp'
+TOKEN_REFRESH_URL = 'https://securetoken.googleapis.com/v1/token'
 FIRESTORE_BASE = 'https://firestore.googleapis.com/v1'
 TIMEOUT = 15
+
+# A Firebase belépési token kb. 1 óráig érvényes. Ennyivel a lejárat előtt
+# már megújítjuk, hogy egy épp induló hívás se kapjon lejárt tokent.
+TOKEN_REFRESH_MARGIN = 300
 
 # Consumed rekordok megőrzési ideje hónapban
 RETENTION_MONTHS = 6
@@ -122,28 +129,75 @@ class FirebaseStore:
         self.doc_root = f'projects/{project_id}/databases/(default)/documents'
         self.doc_base = f'{FIRESTORE_BASE}/{self.doc_root}'
         self.id_token = None
+        self.refresh_token = None
+        self.token_expires_at = 0.0
+        self._auth_lock = threading.Lock()
         self.session = requests.Session()
 
     # --- kapcsolat ---
 
-    def sign_in(self):
-        if self.id_token:
-            return
+    def sign_in(self, force=False):
+        """Érvényes belépési token biztosítása.
+
+        A token kb. 1 óra után lejár; eddig az első tokent használtuk a program
+        bezárásáig, így egy óránál tovább nyitva hagyott ablakban minden hívás
+        401-gyel elbukott. Most a lejárat előtt (vagy 401 után, 'force')
+        megújítjuk a refresh tokennel — ez ugyanaz a névtelen felhasználó
+        marad —, és csak ha ez nem megy, lépünk be újra."""
+        with self._auth_lock:
+            if (not force and self.id_token
+                    and time.time() < self.token_expires_at - TOKEN_REFRESH_MARGIN):
+                return
+            if self.refresh_token:
+                try:
+                    r = self.session.post(
+                        f'{TOKEN_REFRESH_URL}?key={self.api_key}',
+                        data={'grant_type': 'refresh_token',
+                              'refresh_token': self.refresh_token},
+                        timeout=TIMEOUT)
+                    r.raise_for_status()
+                    d = r.json()
+                    self._store_token(d['id_token'], d.get('refresh_token'), d.get('expires_in'))
+                    return
+                except Exception:
+                    pass  # új névtelen belépéssel próbálkozunk
+            try:
+                r = self.session.post(f'{IDENTITY_URL}?key={self.api_key}',
+                                      json={'returnSecureToken': True}, timeout=TIMEOUT)
+                r.raise_for_status()
+                d = r.json()
+                self._store_token(d['idToken'], d.get('refreshToken'), d.get('expiresIn'))
+            except Exception as e:
+                raise FirebaseError(f'Firebase bejelentkezés sikertelen: {e}') from e
+
+    def _store_token(self, id_token, refresh_token, expires_in):
+        self.id_token = id_token
+        if refresh_token:
+            self.refresh_token = refresh_token
         try:
-            r = self.session.post(f'{IDENTITY_URL}?key={self.api_key}',
-                                  json={'returnSecureToken': True}, timeout=TIMEOUT)
-            r.raise_for_status()
-            self.id_token = r.json()['idToken']
-        except Exception as e:
-            raise FirebaseError(f'Firebase bejelentkezés sikertelen: {e}') from e
+            seconds = int(expires_in)
+        except (TypeError, ValueError):
+            seconds = 3600
+        self.token_expires_at = time.time() + seconds
+
+    def _send(self, method, url, **kwargs):
+        """Firestore-hívás érvényes tokennel. 401-re (lejárt/visszavont token)
+        egyszer megújítja a tokent és megismétli — a 401-es kérés nem hajtódott
+        végre, így az írás ismétlése is biztonságos."""
+        self.sign_in()
+        r = self.session.request(method, url, headers={'Authorization': f'Bearer {self.id_token}'},
+                                 timeout=TIMEOUT, **kwargs)
+        if r.status_code == 401:
+            self.sign_in(force=True)
+            r = self.session.request(method, url, headers={'Authorization': f'Bearer {self.id_token}'},
+                                     timeout=TIMEOUT, **kwargs)
+        return r
 
     def _request(self, method, path, *, params=None, json_body=None):
-        self.sign_in()
         try:
-            r = self.session.request(
-                method, f'{self.doc_base}/{path}',
-                headers={'Authorization': f'Bearer {self.id_token}'},
-                params=params, json=json_body, timeout=TIMEOUT)
+            r = self._send(method, f'{self.doc_base}/{path}', params=params, json=json_body)
+        except FirebaseError:
+            raise
         except Exception as e:
             raise FirebaseError(f'Firestore hívás sikertelen: {e}') from e
         if r.status_code == 404:
@@ -171,13 +225,11 @@ class FirebaseStore:
     def _batch_get(self, paths):
         if not paths:
             return {}
-        self.sign_in()
         names = [f'{self.doc_root}/{p}' for p in paths]
         try:
-            r = self.session.post(
-                f'{self.doc_base}:batchGet',
-                headers={'Authorization': f'Bearer {self.id_token}'},
-                json={'documents': names}, timeout=TIMEOUT)
+            r = self._send('POST', f'{self.doc_base}:batchGet', json={'documents': names})
+        except FirebaseError:
+            raise
         except Exception as e:
             raise FirebaseError(f'Firestore batchGet hívás sikertelen: {e}') from e
         if not r.ok:
@@ -193,14 +245,12 @@ class FirebaseStore:
     def _commit(self, writes):
         if not writes:
             return
-        self.sign_in()
         for i in range(0, len(writes), BATCH_LIMIT):
             chunk = writes[i:i + BATCH_LIMIT]
             try:
-                r = self.session.post(
-                    f'{self.doc_base}:commit',
-                    headers={'Authorization': f'Bearer {self.id_token}'},
-                    json={'writes': chunk}, timeout=TIMEOUT)
+                r = self._send('POST', f'{self.doc_base}:commit', json={'writes': chunk})
+            except FirebaseError:
+                raise
             except Exception as e:
                 raise FirebaseError(f'Firestore commit hívás sikertelen: {e}') from e
             if not r.ok:
