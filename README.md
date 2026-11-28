@@ -207,6 +207,14 @@ python gui.py
 Vagy húzd rá a fájlt a `Statisztika_generálás.bat`-ra — ez a GUI-t az
 előre kitöltött fájllal indítja, és rögtön feldolgozza.
 
+**Több fájl egyszerre.** Egyszerre több Excel fájlt is behúzhatsz vagy
+kiválaszthatsz (pl. a hónap összes cégét). A program egymás után dolgozza fel
+őket, a **hónapjuk szerinti sorrendben** (a régebbi előre — egy cég hónapjai
+egymásra épülnek a jövő hónapra átvitt bejelentések miatt). Minden fájlnál a
+megszokott kérdések jönnek, a végén pedig egy összesítő mutatja, melyik fájl
+készült el, melyik maradt ki és miért. A nem Excel fájlokat kihagyja; ha
+feldolgozás közben húzol be újabbakat, azok a sor végére kerülnek.
+
 ## Hol tárolja az adatait
 
 Az `.exe` mellé **semmit nem ír** — így a program mappája tiszta marad, és
@@ -218,9 +226,19 @@ akkor is működik, ha csak olvasható helyre (pl. `Program Files`) telepítik.
 | Cégnév-gyorsítótár (`aliases.json`) | `%APPDATA%\ebevTool\` |
 | Archívum (kész statisztikák) | `Dokumentumok\ebevTool archívum\` |
 | Frissítés ideiglenes fájljai | a rendszer `TEMP` mappája |
+| Frissítési napló (`update.log`) | `%APPDATA%\ebevTool\` |
+| Hibanapló (`error.log`) | `%APPDATA%\ebevTool\` |
 
 A pontos útvonalak a **⚙ Beállítások** ablak alján is látszanak, a mappákat
 onnan egy kattintással meg lehet nyitni.
+
+**Hibanapló.** Minden hiba (a váratlanok is) a teljes hívási lánccal az
+`error.log`-ba kerül; a fájl legfeljebb ~0,5 MB, utána `error.log.1`, `.2`
+következik. Váratlan hibánál a program üzenetben szól, és felkínálja a napló
+megnyitását — ha a hiba ismétlődik, ezt a fájlt érdemes elküldeni. A naplót a
+Beállítások ablak **📄 Hibanapló** gombja is megnyitja. A feldolgozott adatok
+nem kerülnek bele (egy-egy hibaüzenetben ritkán szerepelhet név vagy
+fájlútvonal), a Firebase API-kulcsot kitakarja, és a fájl a gépen marad.
 
 > **Frissítéskor a régi fájlok automatikusan átkerülnek.** A korábbi verziók az
 > `.exe` mellé írtak; az első indításkor a `config.dat` és az `aliases.json`
@@ -272,9 +290,11 @@ python -m pyflakes *.py
 ```
 
 A tesztek hálózat és Firebase nélkül futnak (a Firebase-hívásokat
-ál-kapcsolat helyettesíti), és a `gui.py`-t nem importálják — az importáláskor
-beállítást olvasna és költöztetne. Kiadás előtt mindkettőnek tisztán kell
-lefutnia.
+ál-kapcsolat helyettesíti). A `gui.py` importáláskor beállítást olvasna és a
+régi `config.dat`-ot áthelyezné, ezért az ezt importáló teszt
+(`tests/test_tobb_fajl.py`) előbb ideiglenes adatmappára irányít és a
+költöztetést kikapcsolja — új GUI-tesztnél ugyanezt a fixture-t használd.
+Kiadás előtt mindkét parancsnak tisztán kell lefutnia.
 
 ## Frissítés / új verzió kiadása
 

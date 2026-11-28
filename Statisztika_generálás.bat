@@ -29,4 +29,4 @@ if not exist "%APP%" (
     exit /b 1
 )
 
-start "" "%APP%" %1
+start "" "%APP%" %*
