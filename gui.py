@@ -5,6 +5,7 @@ import platform
 import shutil
 import sys
 import threading
+import time
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +48,7 @@ import person_sync
 import worklog
 import filename_utils
 import dpapi_crypto
+import error_log
 import updater
 from dpapi_crypto import DPAPIError
 from firebase_store import (ConflictError, FirebaseError, FirebaseStore,
@@ -298,6 +300,9 @@ class App:
         self.nav_buttons = {}
         self.history_state = {}
         self.queue_state = {'trees': {}, 'companies': []}
+        # több fájl egymás utáni feldolgozása: {'pending', 'results', 'total', 'current'}
+        self._batch = None
+        self._last_error_dialog = 0.0
         self.update_available = None
 
         self.persons_state = {}
@@ -439,7 +444,7 @@ class App:
                              highlightthickness=1, bd=0)
         drop_card.grid(row=2, column=0, sticky='ew', padx=24, pady=(0, 14))
         self.drop_label = tk.Label(
-            drop_card, text='⬇  vagy húzd ide az Excel fájlt',
+            drop_card, text='⬇  vagy húzd ide az Excel fájlt — akár többet is egyszerre',
             bg=COLORS['card'], fg=COLORS['muted'], font=FONT_BASE, justify='center')
         self.drop_label.pack(fill='x', padx=16, pady=14)
         if DND_AVAILABLE:
@@ -564,6 +569,8 @@ class App:
 
     def _finish_async(self, on_done, result, error):
         self.hide_loading()
+        if error is not None:
+            error_log.log_exception(f'Háttérművelet ({self._loading_text})', error)
         on_done(result, error)
 
     @staticmethod
@@ -633,21 +640,147 @@ class App:
     # --- fájl kiválasztás ---
 
     def _browse(self):
-        path = filedialog.askopenfilename(
-            title='Excel fájl kiválasztása',
+        paths = filedialog.askopenfilenames(
+            title='Excel fájl(ok) kiválasztása',
             filetypes=[('Excel fájlok', '*.xlsx'), ('Minden fájl', '*.*')])
-        if path:
-            self.file_path_var.set(path)
-            self.process_file(path)
+        if paths:
+            self.process_files(list(paths))
 
     def _on_drop(self, event):
-        data = event.data.strip()
-        if data.startswith('{'):
-            path = data[1:data.index('}')]
-        else:
-            path = data.split()[0] if ' ' in data and not os.path.exists(data) else data
+        # A tkdnd a szóközös útvonalat {}-be teszi; a splitlist ezt (és a több
+        # fájlt) helyesen bontja.
+        try:
+            paths = list(self.root.tk.splitlist(event.data))
+        except tk.TclError:
+            paths = [event.data.strip()]
+        self.process_files(paths)
+
+    # --- több fájl egymás után ---
+
+    EXCEL_EXTENSIONS = ('.xlsx', '.xlsm')
+
+    def process_files(self, paths):
+        """Egy vagy több fájl feldolgozása egymás után.
+
+        Egy cég hónapjai egymásra épülnek (a jövő hónapra szóló bejelentések
+        átkerülnek), ezért a fájlokat a hónapjuk szerint rendezzük: a régebbi
+        hónap kerül előre. Minden fájl a megszokott módon fut, a kérdésekkel
+        együtt; a végén összesítő jelenik meg."""
+        paths = [p for p in paths if p and str(p).strip()]
+        if len(paths) > 1:
+            skipped = [p for p in paths if os.path.isdir(p)
+                       or not p.lower().endswith(self.EXCEL_EXTENSIONS)]
+            for p in skipped:
+                self.log(f'Kihagyva (nem Excel fájl): {os.path.basename(p) or p}')
+            paths = [p for p in paths if p not in skipped]
+        if not paths:
+            return
+        ordered = self._order_files(paths) if len(paths) > 1 else paths
+
+        if self._batch is not None:
+            # épp fut egy feldolgozás: a sor végére kerülnek
+            self._batch['pending'].extend(ordered)
+            self._batch['total'] += len(ordered)
+            self.log(f"Sorba állítva: {', '.join(os.path.basename(p) for p in ordered)}")
+            return
+
+        self._batch = {'pending': list(ordered), 'results': [], 'total': len(ordered),
+                       'current': None}
+        if len(ordered) > 1:
+            self.log(f'{len(ordered)} fájl feldolgozása egymás után (hónap szerinti sorrendben): '
+                     + ', '.join(os.path.basename(p) for p in ordered))
+        self._next_file()
+
+    @staticmethod
+    def _file_month(path):
+        """A fájl hónapja ('ÉÉÉÉ-HH') a bejelentési dátumokból, vagy None."""
+        try:
+            _header, data_rows, fmt = generate.read_input(path)
+            serial, _cur, _fut = generate.extract_entries(data_rows, fmt, problems=[], withdrawn={})
+            return generate.serial_to_ym(serial) if serial is not None else None
+        except Exception:
+            return None
+
+    def _order_files(self, paths):
+        months = {p: self._file_month(p) for p in paths}
+        # az ismeretlen hónapú fájlok a végére, egyébként a megadott sorrend marad
+        return sorted(paths, key=lambda p: (months[p] is None, months[p] or '', paths.index(p)))
+
+    def _next_file(self):
+        batch = self._batch
+        if batch is None:
+            return
+        if not batch['pending']:
+            self._batch = None
+            if batch['total'] > 1:
+                self._show_batch_summary(batch['results'])
+            return
+        path = batch['pending'].pop(0)
+        batch['current'] = path
+        if batch['total'] > 1:
+            self.log(f"=== {len(batch['results']) + 1}/{batch['total']}: {os.path.basename(path)}")
         self.file_path_var.set(path)
         self.process_file(path)
+
+    def _file_done(self, status):
+        """Egy fájl feldolgozása véget ért ('status' az összesítőbe) — jöhet a következő."""
+        batch = self._batch
+        if batch is None or batch.get('current') is None:
+            return
+        batch['results'].append((os.path.basename(batch['current']), status))
+        batch['current'] = None
+        self.root.after(0, self._next_file)
+
+    def _abort_batch(self, reason):
+        batch, self._batch = self._batch, None
+        if batch is None:
+            return
+        # az épp futó fájl a saját útján végigmegy, csak a sorban állók maradnak ki
+        rest = [os.path.basename(p) for p in batch['pending']]
+        if rest:
+            self.log(f"A sorban álló fájlok feldolgozása leállt ({reason}): {', '.join(rest)} "
+                     '— ezeket indítsd el újra.')
+
+    def _show_batch_summary(self, results):
+        ok = sum(1 for _name, status in results if status.startswith('kész'))
+        lines = '\n'.join(f"{'✔' if status.startswith('kész') else '•'} {name} — {status}"
+                          for name, status in results)
+        self.log(f'Összesen {len(results)} fájl, ebből {ok} elkészült.')
+        title = 'Kész' if ok == len(results) else 'Kész — nem minden fájl ment végig'
+        show = messagebox.showinfo if ok == len(results) else messagebox.showwarning
+        show(title, f'{len(results)} fájl feldolgozva:\n\n{lines}')
+
+    # --- váratlan hibák ---
+
+    def report_unexpected(self, context, exc):
+        """Váratlan (kezeletlen) hiba: a napló már megvan; a felület
+        helyreállítása (betöltő képernyő le, sor leállítva) és egy üzenet."""
+        if getattr(self, '_loading_active', False):
+            self.hide_loading()
+        self._abort_batch('váratlan hiba')
+        self.log(f'HIBA (váratlan): {exc}')
+        now = time.monotonic()
+        if now - self._last_error_dialog < 3:
+            return  # egy hibasorozat ne nyisson tucatnyi ablakot
+        self._last_error_dialog = now
+        if messagebox.askyesno(
+                'Váratlan hiba',
+                f'Váratlan hiba történt:\n{exc}\n\n'
+                f'A részletek a hibanaplóba kerültek:\n{error_log.log_path()}\n\n'
+                'Ha a hiba ismétlődik, küldd el ezt a fájlt. Megnyitod a hibanaplót?',
+                icon='error'):
+            self.open_error_log()
+
+    def _on_tk_exception(self, exc_type, exc, tb):
+        """A Tk-eseménykezelőkben keletkező hiba (eddig csendben elveszett)."""
+        if exc.__traceback__ is None:
+            exc.__traceback__ = tb
+        error_log.log_exception('Hiba a felületen', exc)
+        self.report_unexpected('Hiba a felületen', exc)
+
+    def open_error_log(self):
+        path = error_log.log_path()
+        self._open_path(path if os.path.exists(path) else filename_utils.user_data_dir())
 
     # --- cégfelismerés ---
 
@@ -727,10 +860,13 @@ class App:
         try:
             ctx = self._process_file_prepare(path)
         except Exception as e:
+            error_log.log_exception(f'Beolvasás ({os.path.basename(path)})', e)
             self.log(f'HIBA: {e}')
             messagebox.showerror('Hiba', f'A feldolgozás nem sikerült:\n{e}')
+            self._file_done('hiba')
             return
         if ctx is None:
+            self._file_done('kihagyva')
             return
 
         # A személyeket és az előzményeket egy menetben töltjük: háttérszálon
@@ -785,6 +921,7 @@ class App:
         previous = loaded.get('history') or []
         if previous and not self._confirm_reprocess(ctx, previous):
             self.log('Megszakítva: ezt a hónapot már feldolgozták.')
+            self._file_done('kihagyva (már feldolgozva)')
             return
 
         self._process_file_check_persons(ctx)
@@ -1237,6 +1374,7 @@ class App:
         if error:
             self.log(f'HIBA: {error}')
             messagebox.showerror('Hiba', f'A feldolgozás nem sikerült:\n{error}')
+            self._file_done('hiba')
             return
         for item in result['logs']:
             if item[0] == 'text':
@@ -1254,6 +1392,7 @@ class App:
                 'Mit tegyél: egyeztess a kollégával, melyik verzió a helyes. '
                 'Ha a tiéd, futtasd le újra a feldolgozást — akkor a friss '
                 'állapotból dolgozik.')
+            self._file_done('ütközés (a várakozási sor nem változott)')
             return
 
         if result.get('no_connection'):
@@ -1277,6 +1416,8 @@ class App:
                 f"A várakozási sort kijavítottuk — dolgozd fel újra a(z) {months} "
                 f"havi fájlt is, különben annak a statisztikája a régi adatokat "
                 f"tartalmazza.")
+        warned = result.get('no_connection') or result.get('firestore_warning')
+        self._file_done('kész, figyelmeztetéssel' if warned else 'kész')
 
     # --- Előzmények nézet (beágyazott, nem külön ablak) ---
 
@@ -2050,7 +2191,9 @@ class App:
                    command=lambda: self._open_path(filename_utils.user_data_dir())
                    ).pack(side='left', padx=(0, 6))
         ttk.Button(loc_btns, text='📂  Archívum', style='Secondary.TButton',
-                   command=lambda: self._open_path(default_archive_dir())).pack(side='left')
+                   command=lambda: self._open_path(default_archive_dir())).pack(side='left', padx=(0, 6))
+        ttk.Button(loc_btns, text='📄  Hibanapló', style='Secondary.TButton',
+                   command=self.open_error_log).pack(side='left')
 
         status_lbl = ttk.Label(dlg, text='', background=COLORS['card'], foreground=COLORS['danger'],
                                font=FONT_BASE, wraplength=380, justify='center')
@@ -3286,12 +3429,24 @@ class App:
 
 
 def main():
+    holder = {}
+
+    def on_unexpected(context, exc):
+        # háttérszálból is jöhet: a Tk főszálon jelezzük
+        root, app = holder.get('root'), holder.get('app')
+        if root is not None and app is not None:
+            root.after(0, lambda: app.report_unexpected(context, exc))
+
+    error_log.install(on_unexpected)
     updater.cleanup_leftovers()
     root = TkinterDnD.Tk() if DND_AVAILABLE else tk.Tk()
+    holder['root'] = root
     app = App(root)
+    holder['app'] = app
+    root.report_callback_exception = app._on_tk_exception
     root.after(1500, app.check_update_silently)
     if len(sys.argv) > 1:
-        root.after(200, lambda: app.process_file(sys.argv[1]))
+        root.after(200, lambda: app.process_files(sys.argv[1:]))
     root.mainloop()
 
 
